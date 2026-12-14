@@ -41,6 +41,8 @@ interface SyncOptions {
   contact?: string;
   directory?: string;
   baselineDirectory?: string;
+  /** A runtime snapshot supplied by the scheduled job, used before the bundled baseline. */
+  currentSnapshot?: Snapshot;
   /** Each destination's official visa information page; `visaPages` from shared/visa-pages.ts by default. */
   visaPages?: Record<string, string>;
   /** Reviews of destinations whose own visa policy differs; `policyReviews` from shared/policy-reviews.ts by default. */
@@ -301,7 +303,7 @@ export async function runSync(options: SyncOptions = {}, dependencies: SyncDepen
   const lockPath = resolve(directory, 'sync.lock');
   const lock = await open(lockPath, 'wx');
   try {
-    const current = await servedSnapshot(directory);
+    const current = options.currentSnapshot ?? (await servedSnapshot(directory));
     const codes = Object.keys(wikipediaPages).sort();
     const index = nameIndex(codes);
     const policyTitles = [...new Set(codes.flatMap(code => policyPages[code] ?? []))];
@@ -562,7 +564,7 @@ export async function runSync(options: SyncOptions = {}, dependencies: SyncDepen
       } else if (publish) log('No new snapshot to publish.\n');
       if (!publish && !baseline) log('Check complete; nothing was published.\n');
     }
-    return { report, snapshot, exitCode: issues.length ? 2 : 0 };
+    return { report: { ...report, changes, missing }, snapshot, exitCode: issues.length ? 2 : 0 };
   } finally {
     await lock.close();
     await unlink(lockPath);

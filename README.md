@@ -31,10 +31,12 @@ docker compose exec -T app yarn test
 ## Updating visa data
 
 ```bash
-docker compose exec -T app node scripts/sync-passports.ts --baseline
+docker compose exec -T app node scripts/sync-passports.ts --publish
 ```
 
-Before committing, read `src/.data/passports/last-check.json`: the rule changes, notes that couldn't be read, and official visa sites that changed, were dropped or couldn't be verified. Import the new file from `src/server/data/` in `src/server/utils/passport-data.ts`, then commit and push. Pushes to `master` deploy to Vercel.
+This publishes a snapshot to the local Docker app if the checks pass. Read `src/.data/passports/last-check.json` for rule changes, unreadable notes, and official sites that changed or could not be verified.
+
+In production, AWS checks the visa sources every Monday and stores the reports and approved snapshots in S3. GitHub Actions deploys application code to AWS on pushes to `master`. See the [AWS runbook](infra/aws/README.md).
 
 ## Credits
 

@@ -1,0 +1,63 @@
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-aws
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      STACK_NAME: ${{ vars.AWS_STACK_NAME || 'passportunlock' }}
+      AWS_DEPLOY_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN || 'arn:aws:iam::266735818208:role/passportunlock-GitHubDeploymentRole-Ej6rKVIDhgz5' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and test in Docker
+        run: |
+          cp .env.example .env
+          env UID="$(id -u)" GID="$(id -g)" docker compose build app
+          docker compose run --rm --no-deps -T -e NITRO_PRESET=aws-lambda app sh -c '
+            yarn install --immutable &&
+            yarn test &&
+            yarn build &&
+            node scripts/package-aws-sync.ts
+          '
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Read stack outputs
+        run: |
+          aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].Outputs' --output json |
+            jq -r '.[] | "\(.OutputKey)=\(.OutputValue)"' >> "$GITHUB_ENV"
+      - name: Publish assets and Lambda packages
+        run: |
+          aws s3 sync src/.output/public "s3://$StaticBucketName/" --only-show-errors --cache-control 'public, max-age=2592000'
+          (cd src/.output/server && zip -q -r "$RUNNER_TEMP/site.zip" .)
+          (cd src/.output/sync && zip -q -r "$RUNNER_TEMP/sync.zip" .)
+          aws lambda update-function-code --function-name "$SyncFunctionName" --zip-file "fileb://$RUNNER_TEMP/sync.zip" --query LastUpdateStatus
+          aws lambda wait function-updated-v2 --function-name "$SyncFunctionName"
+          aws lambda update-function-code --function-name "$WebsiteFunctionName" --zip-file "fileb://$RUNNER_TEMP/site.zip" --query LastUpdateStatus
+          aws lambda wait function-updated-v2 --function-name "$WebsiteFunctionName"
+      - name: Refresh the CDN and check the release
+        run: |
+          invalidation=$(aws cloudfront create-invalidation --distribution-id "$DistributionId" --paths '/*' --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DistributionId" --id "$invalidation"
+          aws_route="$WebsiteDomain:443:$DistributionDomain:443"
+          curl -fsS --connect-to "$aws_route" "https://$WebsiteDomain/" -o /dev/null
+          curl -fsS --connect-to "$aws_route" "https://$WebsiteDomain/api/visa?passport=nz&destination=jp" | jq -e '.sourceDate'
+          curl -fsS --connect-to "$aws_route" "https://$WebsiteDomain/sitemap.xml" | grep -F "https://$WebsiteDomain/sitemaps/pages.xml"

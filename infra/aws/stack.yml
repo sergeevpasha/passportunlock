@@ -1,0 +1,447 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Passport Unlock on CloudFront, Lambda, and S3.
+
+Parameters:
+  GitHubRepository:
+    Type: String
+    Default: sergeevpasha/passportunlock
+    AllowedPattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+  ExistingGitHubOidcProviderArn:
+    Type: String
+    Default: ''
+    Description: Set this when the account already trusts token.actions.githubusercontent.com.
+  SiteDomain:
+    Type: String
+    Default: ''
+    AllowedPattern: '([a-z0-9-]+\.)*[a-z0-9-]*'
+  CertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '(^$|^arn:aws:acm:us-east-1:[0-9]{12}:certificate/[0-9a-f-]+$)'
+    Description: ACM certificate in us-east-1 covering the domain and its www name.
+  AnalyticsId:
+    Type: String
+    Default: ''
+  ScheduleEnabled:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+Rules:
+  DomainWithCertificate:
+    Assertions:
+      - Assert:
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals: [!Ref SiteDomain, '']
+                - Fn::Equals: [!Ref CertificateArn, '']
+            - Fn::And:
+                - Fn::Not: [Fn::Equals: [!Ref SiteDomain, '']]
+                - Fn::Not: [Fn::Equals: [!Ref CertificateArn, '']]
+        AssertDescription: Supply both the site domain and the certificate ARN, or leave both empty.
+
+Conditions:
+  CreateGitHubOidcProvider: !Equals [!Ref ExistingGitHubOidcProviderArn, '']
+  HasSiteDomain: !And [!Not [!Equals [!Ref SiteDomain, '']], !Not [!Equals [!Ref CertificateArn, '']]]
+  RunSchedule: !Equals [!Ref ScheduleEnabled, 'true']
+
+Resources:
+  DataBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration: { Status: Enabled }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  StaticBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  SiteRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ReadVisaData
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub ${DataBucket.Arn}/visa-data/current.json
+                  - !Sub ${DataBucket.Arn}/visa-data/snapshots/*
+
+  SiteFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Role: !GetAtt SiteRole.Arn
+      Handler: index.handler
+      MemorySize: 1024
+      Timeout: 25
+      Environment:
+        Variables:
+          NUXT_PASSPORT_DATA_BUCKET: !Ref DataBucket
+          NUXT_PUBLIC_GTAG_ID: !Ref AnalyticsId
+      Code:
+        ZipFile: |
+          exports.handler = async () => ({
+            statusCode: 503,
+            headers: { 'Cache-Control': 'no-store' },
+            body: 'The first Passport Unlock release is pending.'
+          });
+
+  SiteUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: AWS_IAM
+      TargetFunctionArn: !GetAtt SiteFunction.Arn
+
+  SiteOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-lambda
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  StaticOriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub ${AWS::StackName}-static
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  SiteCache:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub ${AWS::StackName}-pages
+        DefaultTTL: 0
+        MinTTL: 0
+        MaxTTL: 604800
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          CookiesConfig: { CookieBehavior: none }
+          HeadersConfig:
+            HeaderBehavior: whitelist
+            Headers: [x-passport-viewer-host]
+          QueryStringsConfig:
+            QueryStringBehavior: whitelist
+            QueryStrings: [passport, destination, group, score, p1, p2, p3, s1, s2, s3]
+
+  ViewerHost:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub ${AWS::StackName}-host
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Preserve the public host and redirect www to the apex.
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        function handler(event) {
+          var request = event.request;
+          var host = request.headers.host.value.toLowerCase();
+          if ('${SiteDomain}' && host !== '${SiteDomain}') {
+            var query = [];
+            for (var name in request.querystring) {
+              var parameter = request.querystring[name];
+              var values = parameter.multiValue || [parameter];
+              for (var i = 0; i < values.length; i++) {
+                query.push(name + '=' + values[i].value);
+              }
+            }
+            return {
+              statusCode: 301,
+              headers: { location: { value: 'https://${SiteDomain}' + request.uri + (query.length ? '?' + query.join('&') : '') } }
+            };
+          }
+          request.headers['x-passport-viewer-host'] = { value: host };
+          return request;
+        }
+
+  ProtectPreview:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub ${AWS::StackName}-staging
+        CustomHeadersConfig:
+          Items:
+            - Header: X-Robots-Tag
+              Value: noindex
+              Override: true
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        Aliases: !If [HasSiteDomain, [!Ref SiteDomain, !Sub 'www.${SiteDomain}'], !Ref 'AWS::NoValue']
+        ViewerCertificate: !If
+          - HasSiteDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: nuxt
+            DomainName: !Select [2, !Split ['/', !GetAtt SiteUrl.FunctionUrl]]
+            OriginAccessControlId: !GetAtt SiteOriginAccess.Id
+            CustomOriginConfig: { OriginProtocolPolicy: https-only, OriginSSLProtocols: [TLSv1.2] }
+          - Id: static
+            DomainName: !GetAtt StaticBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt StaticOriginAccess.Id
+            S3OriginConfig: { OriginAccessIdentity: '' }
+        DefaultCacheBehavior:
+          TargetOriginId: nuxt
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachePolicyId: !Ref SiteCache
+          Compress: true
+          ResponseHeadersPolicyId: !If [HasSiteDomain, !Ref 'AWS::NoValue', !Ref ProtectPreview]
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt ViewerHost.FunctionARN
+        CacheBehaviors:
+          - PathPattern: /_nuxt/*
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+          - PathPattern: /flags/*
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+          - PathPattern: /covers/*
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+          - PathPattern: /brand/*
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+          - PathPattern: /licenses/*
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+          - PathPattern: /og-image.png
+            TargetOriginId: static
+            ViewerProtocolPolicy: redirect-to-https
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            Compress: true
+        CustomErrorResponses:
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 0
+
+  InvokeSiteUrlFromCloudFront:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunctionUrl
+      FunctionName: !Ref SiteFunction
+      FunctionUrlAuthType: AWS_IAM
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  InvokeSiteFromCloudFront:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SiteFunction
+      InvokedViaFunctionUrl: true
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  StaticBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref StaticBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub ${StaticBucket.Arn}/*
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  SyncRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RefreshVisaData
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt DataBucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource:
+                  - !Sub ${DataBucket.Arn}/visa-data/current.json
+                  - !Sub ${DataBucket.Arn}/visa-data/snapshots/*
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${DataBucket.Arn}/visa-data/checks/*
+              - Effect: Allow
+                Action: cloudfront:CreateInvalidation
+                Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+  SyncFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: nodejs24.x
+      Architectures: [arm64]
+      Role: !GetAtt SyncRole.Arn
+      Handler: index.handler
+      MemorySize: 1024
+      ReservedConcurrentExecutions: 1
+      Timeout: 900
+      Environment:
+        Variables:
+          PASSPORT_DATA_BUCKET: !Ref DataBucket
+          DISTRIBUTION_ID: !Ref Distribution
+          WIKIMEDIA_CONTACT: https://passportunlock.com
+      Code:
+        ZipFile: |
+          exports.handler = async () => { throw new Error('Deploy the sync function before enabling the schedule.'); };
+
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: { aws:SourceAccount: !Ref 'AWS::AccountId' }
+      Policies:
+        - PolicyName: InvokeSync
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt SyncFunction.Arn
+
+  SyncSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Check the visa sources every Monday, at the same time as the former GitHub schedule.
+      FlexibleTimeWindow: { Mode: 'OFF' }
+      ScheduleExpression: cron(17 3 ? * MON *)
+      ScheduleExpressionTimezone: UTC
+      State: !If [RunSchedule, ENABLED, DISABLED]
+      Target:
+        Arn: !GetAtt SyncFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+        Input: '{}'
+        RetryPolicy:
+          MaximumEventAgeInSeconds: 3600
+          MaximumRetryAttempts: 2
+
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateGitHubOidcProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  GitHubDeploymentRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If [CreateGitHubOidcProvider, !Ref GitHubOidcProvider, !Ref ExistingGitHubOidcProviderArn]
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:ref:refs/heads/master
+      Policies:
+        - PolicyName: DeployPassportUnlock
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource: !Ref 'AWS::StackId'
+              - Effect: Allow
+                Action: [lambda:UpdateFunctionCode, lambda:GetFunctionConfiguration]
+                Resource: [!GetAtt SiteFunction.Arn, !GetAtt SyncFunction.Arn]
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !GetAtt StaticBucket.Arn
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub ${StaticBucket.Arn}/*
+              - Effect: Allow
+                Action: [cloudfront:CreateInvalidation, cloudfront:GetInvalidation]
+                Resource: !Sub arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}
+
+Outputs:
+  StaticBucketName: { Value: !Ref StaticBucket }
+  DataBucketName: { Value: !Ref DataBucket }
+  WebsiteFunctionName: { Value: !Ref SiteFunction }
+  SyncFunctionName: { Value: !Ref SyncFunction }
+  DistributionId: { Value: !Ref Distribution }
+  DistributionDomain: { Value: !GetAtt Distribution.DomainName }
+  WebsiteDomain: { Value: !If [HasSiteDomain, !Ref SiteDomain, !GetAtt Distribution.DomainName] }
+  GitHubDeploymentRoleArn: { Value: !GetAtt GitHubDeploymentRole.Arn }

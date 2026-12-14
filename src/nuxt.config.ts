@@ -6,6 +6,8 @@ const WORLD_MAP_CODE =
   /[\\/](@d3-maps|d3-[a-z]+|topojson-client|iso-3166)[\\/]|world-map\.ts|WorldArtwork\.vue|PassportMap\.vue/;
 
 // https://nuxt.com/docs/api/configuration/nuxt-config
+const awsLambda = process.env.NITRO_PRESET === 'aws-lambda';
+
 export default defineNuxtConfig({
   devtools: { enabled: true },
   modules: ['@nuxt/eslint', 'nuxt-gtag'],
@@ -20,20 +22,29 @@ export default defineNuxtConfig({
   runtimeConfig: {
     // Compose mounts the application here; override for another production storage location.
     passportDataDirectory: '/var/www/.data/passports',
+    passportDataBucket: '',
   },
   routeRules: {
     // Pages, API answers, the sitemaps and robots.txt change only with a deployment, which brings the data snapshot.
     // Vercel's CDN keeps each response until the next deployment (its cache key includes the deployment), so the
     // function renders an address once per deployment and region instead of on every request. Browsers still ask the
     // CDN each time. A response that depends on anything else, such as the time or a cookie, must opt out.
-    '/**': { headers: { 'vercel-cdn-cache-control': 'public, max-age=31536000' } },
+    '/**': {
+      headers: awsLambda
+        ? { 'cache-control': 'public, max-age=0, s-maxage=604800' }
+        : { 'vercel-cdn-cache-control': 'public, max-age=31536000' },
+    },
     // The comparison answers with each snapshot's age in days, so it stays out of the cache, as its no-store asks.
-    '/api/compare': { headers: { 'vercel-cdn-cache-control': 'no-store' } },
+    '/api/compare': {
+      headers: awsLambda ? { 'cache-control': 'no-store' } : { 'vercel-cdn-cache-control': 'no-store' },
+    },
+    '/compare': { headers: awsLambda ? { 'cache-control': 'no-store' } : {} },
     // Browsers keep the logo and passport covers instead of asking again on every page.
     '/brand/**': { headers: { 'cache-control': 'public, max-age=2592000' } },
     '/covers/**': { headers: { 'cache-control': 'public, max-age=2592000' } },
   },
   nitro: {
+    ...(awsLambda && { serveStatic: false }),
     // flag-icons SVGs are served as static files (/flags/1x1/nz.svg, /flags/4x3/nz.svg) instead of being bundled.
     publicAssets: [
       {
