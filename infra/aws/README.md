@@ -11,7 +11,7 @@ CloudFront serves static assets from a private S3 bucket and forwards page and A
      --template-file infra/aws/stack.yml --capabilities CAPABILITY_IAM
    ```
 
-   If the account already has a GitHub OIDC provider, add `--parameter-overrides ExistingGitHubOidcProviderArn=<provider-arn>`. Set `GitHubRepository` if deploying from a different repository. The trust policy allows only deployments from that repository's `master` branch.
+   If the account already has a GitHub OIDC provider, add `--parameter-overrides ExistingGitHubOidcProviderArn=<provider-arn>`. If deploying from another repository, set `GitHubRepository`, `GitHubOwnerId`, and `GitHubRepositoryId` and enable immutable OIDC subjects for that repository. The trust policy matches the repository and owner's immutable GitHub IDs and its `master` branch.
 
 2. The workflow uses the production IAM role by default. When creating a replacement stack, read the stack outputs and set the repository variable `AWS_DEPLOY_ROLE_ARN` to `GitHubDeploymentRoleArn`. If using a different stack name or region, also set `AWS_STACK_NAME` or `AWS_REGION`. Run **Deploy to AWS** from `master` or push the code to that branch. Its smoke checks use CloudFront directly.
 

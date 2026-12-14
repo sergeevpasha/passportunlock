@@ -6,6 +6,14 @@ Parameters:
     Type: String
     Default: sergeevpasha/passportunlock
     AllowedPattern: '[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+'
+  GitHubOwnerId:
+    Type: String
+    Default: '30777415'
+    AllowedPattern: '[0-9]+'
+  GitHubRepositoryId:
+    Type: String
+    Default: '1394200875'
+    AllowedPattern: '[0-9]+'
   ExistingGitHubOidcProviderArn:
     Type: String
     Default: ''
@@ -414,7 +422,10 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepository}:ref:refs/heads/master
+                token.actions.githubusercontent.com:sub: !Sub
+                  - repo:${Owner}@${GitHubOwnerId}/${Repository}@${GitHubRepositoryId}:ref:refs/heads/master
+                  - Owner: !Select [0, !Split ['/', !Ref GitHubRepository]]
+                    Repository: !Select [1, !Split ['/', !Ref GitHubRepository]]
       Policies:
         - PolicyName: DeployPassportUnlock
           PolicyDocument:
