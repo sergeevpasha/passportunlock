@@ -50,9 +50,9 @@ jobs:
           (cd src/.output/server && zip -q -r "$RUNNER_TEMP/site.zip" .)
           (cd src/.output/sync && zip -q -r "$RUNNER_TEMP/sync.zip" .)
           aws lambda update-function-code --function-name "$SyncFunctionName" --zip-file "fileb://$RUNNER_TEMP/sync.zip" --query LastUpdateStatus
-          aws lambda wait function-updated-v2 --function-name "$SyncFunctionName"
+          aws lambda wait function-updated --function-name "$SyncFunctionName"
           aws lambda update-function-code --function-name "$WebsiteFunctionName" --zip-file "fileb://$RUNNER_TEMP/site.zip" --query LastUpdateStatus
-          aws lambda wait function-updated-v2 --function-name "$WebsiteFunctionName"
+          aws lambda wait function-updated --function-name "$WebsiteFunctionName"
       - name: Refresh the CDN and check the release
         run: |
           invalidation=$(aws cloudfront create-invalidation --distribution-id "$DistributionId" --paths '/*' --query Invalidation.Id --output text)
